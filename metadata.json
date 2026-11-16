@@ -1,0 +1,8 @@
+{
+  "name": "Nonnie's Closet",
+  "description": "A private family archive for displaying, claiming, and curating cherished antiques and home goods across generations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

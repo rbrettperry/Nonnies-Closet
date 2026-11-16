@@ -1,0 +1,338 @@
+{
+  "entities": {
+    "Item": {
+      "title": "Heirloom Item",
+      "description": "An antique or home good available for family members to browse and claim, hosted either in the primary Estate Collection or a family member's personal space.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier matching the Firestore document ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Name of the antique or home good."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Detailed description, materials, and story of the item."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Furniture",
+            "Lighting",
+            "Ceramics & Glass",
+            "Silver & Brass",
+            "Artwork & Prints",
+            "Textiles & Rugs",
+            "Books & Ephemera",
+            "Home Goods",
+            "Tools",
+            "Garden & Plants"
+          ],
+          "description": "Curatorial category of the item."
+        },
+        "era": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Approximate era, period, or decade (e.g., c. 1890 Victorian)."
+        },
+        "condition": {
+          "type": "string",
+          "enum": ["Mint", "Excellent", "Good", "Patina / Aged"],
+          "description": "Physical condition assessment."
+        },
+        "dimensions": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Measurements or dimensions."
+        },
+        "provenance": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Family history or room origin."
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300000,
+          "description": "Static asset path, HTTPS URL, or compressed JPEG/WebP data URI."
+        },
+        "spaceType": {
+          "type": "string",
+          "enum": ["estate", "personal"],
+          "description": "Whether the item belongs to the primary Estate Collection or a family member's personal space."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the creator/owner."
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the owner (non-PII)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["available", "claimed", "archived"],
+          "description": "Current availability status."
+        },
+        "claimedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the family member who claimed this item, or null when unclaimed."
+        },
+        "claimedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the family member who claimed this item, or null when unclaimed."
+        },
+        "claimNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional pickup or family note added when claiming."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the item was claimed, or null when unclaimed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last modification."
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description",
+        "category",
+        "era",
+        "condition",
+        "dimensions",
+        "provenance",
+        "imageUrl",
+        "spaceType",
+        "ownerId",
+        "ownerName",
+        "status",
+        "claimedByUid",
+        "claimedByName",
+        "claimNote",
+        "claimedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ItemPhoto": {
+      "title": "Heirloom Item Photograph",
+      "description": "An individual photograph (front, back, detail, maker's mark) belonging to an Item in the /items/{itemId}/photos subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier matching the Firestore photo document ID."
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent Item document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the parent item's owner."
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300000,
+          "description": "Static asset path, HTTPS URL, or compressed JPEG/WebP data URI."
+        },
+        "order": {
+          "type": "integer",
+          "description": "Zero-based display order (0 through 7; index 0 is the cover photo)."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["family", "owner_only"],
+          "description": "Mirrors parent item visibility ('family' when available or claimed, 'owner_only' when archived)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last modification."
+        }
+      },
+      "required": [
+        "id",
+        "itemId",
+        "ownerId",
+        "imageUrl",
+        "order",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MemberProfile": {
+      "title": "Family Member Space Profile",
+      "description": "Non-PII public space metadata for an authenticated family member.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "spaceTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "spaceDescription": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "roleLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["family"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "spaceTitle",
+        "spaceDescription",
+        "roleLabel",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivate": {
+      "title": "Private User Account Info",
+      "description": "Isolated PII record containing the user's email address, accessible strictly by the owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "Admin Marker",
+      "description": "Trusted marker document designating an estate owner / admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedAt"]
+    }
+  },
+  "firestore": {
+    "/items/{itemId}": {
+      "schema": { "$ref": "#/entities/Item" },
+      "description": "Shared family antique & home goods catalog plus personal space inventory items."
+    },
+    "/items/{itemId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/ItemPhoto" },
+      "description": "Additional gallery photographs (up to 8 per item) stored in a subcollection to avoid the 1MB document size limit."
+    },
+    "/memberProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/MemberProfile" },
+      "description": "Non-PII space profile for each participating family member."
+    },
+    "/usersPrivate/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Strictly isolated PII (email) per authenticated user."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted estate owner / curator roles."
+    }
+  }
+}

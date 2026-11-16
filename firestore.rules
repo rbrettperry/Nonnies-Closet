@@ -1,0 +1,452 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'r.brett.perry@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Helpers (Anti-Update-Gap Blueprints)
+    // -------------------------------------------------------------------------
+    function isValidCategory(cat) {
+      return cat in [
+        'Furniture',
+        'Lighting',
+        'Ceramics & Glass',
+        'Silver & Brass',
+        'Artwork & Prints',
+        'Textiles & Rugs',
+        'Books & Ephemera',
+        'Home Goods',
+        'Tools',
+        'Garden & Plants'
+      ];
+    }
+
+    function isValidCondition(cond) {
+      return cond in ['Mint', 'Excellent', 'Good', 'Patina / Aged'];
+    }
+
+    function isValidItem(data, itemId) {
+      let allowedKeys = [
+        'id',
+        'title',
+        'description',
+        'category',
+        'era',
+        'condition',
+        'dimensions',
+        'provenance',
+        'imageUrl',
+        'spaceType',
+        'ownerId',
+        'ownerName',
+        'status',
+        'claimedByUid',
+        'claimedByName',
+        'claimNote',
+        'claimedAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidId(data.id) &&
+        data.id == itemId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.description is string && data.description.size() <= 1000 &&
+        isValidCategory(data.category) &&
+        data.era is string && data.era.size() <= 60 &&
+        isValidCondition(data.condition) &&
+        data.dimensions is string && data.dimensions.size() <= 80 &&
+        data.provenance is string && data.provenance.size() <= 300 &&
+        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 300000 &&
+        data.spaceType in ['estate', 'personal'] &&
+        isValidId(data.ownerId) &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80 &&
+        data.status in ['available', 'claimed', 'archived'] &&
+        data.claimNote is string && data.claimNote.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (
+          (
+            data.status == 'claimed' &&
+            isValidId(data.claimedByUid) &&
+            data.claimedByName is string && data.claimedByName.size() >= 1 && data.claimedByName.size() <= 80 &&
+            data.claimedAt is timestamp
+          ) ||
+          (
+            data.status in ['available', 'archived'] &&
+            data.claimedByUid == null &&
+            data.claimedByName == null &&
+            data.claimedAt == null
+          )
+        );
+    }
+
+    function isValidItemPhoto(data, itemId, photoId) {
+      let allowedKeys = [
+        'id',
+        'itemId',
+        'ownerId',
+        'imageUrl',
+        'order',
+        'visibility',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidId(data.id) &&
+        data.id == photoId &&
+        isValidId(data.itemId) &&
+        data.itemId == itemId &&
+        isValidId(data.ownerId) &&
+        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 300000 &&
+        data.order is int && data.order >= 0 && data.order < 8 &&
+        data.visibility in ['family', 'owner_only'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMemberProfile(data, userId) {
+      let allowedKeys = [
+        'uid',
+        'displayName',
+        'spaceTitle',
+        'spaceDescription',
+        'roleLabel',
+        'visibility',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.spaceTitle is string && data.spaceTitle.size() >= 1 && data.spaceTitle.size() <= 100 &&
+        data.spaceDescription is string && data.spaceDescription.size() <= 400 &&
+        data.roleLabel is string && data.roleLabel.size() >= 1 && data.roleLabel.size() <= 40 &&
+        data.visibility == 'family' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, userId) {
+      let allowedKeys = ['uid', 'email', 'createdAt', 'updatedAt'];
+      return data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: items
+    // -------------------------------------------------------------------------
+    match /items/{itemId} {
+      allow get: if isValidId(itemId) && (
+        existing().status == 'available' ||
+        (isVerified() && (
+          existing().ownerId == request.auth.uid ||
+          existing().claimedByUid == request.auth.uid ||
+          isAdmin()
+        ))
+      );
+
+      allow list: if resource.data.status == 'available' || (
+        isVerified() && (
+          resource.data.ownerId == request.auth.uid ||
+          resource.data.claimedByUid == request.auth.uid ||
+          isAdmin()
+        )
+      );
+
+      allow create: if isVerified() &&
+        isValidId(itemId) &&
+        isValidItem(incoming(), itemId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status in ['available', 'archived'] &&
+        incoming().claimedByUid == null &&
+        incoming().claimedByName == null &&
+        incoming().claimNote == '' &&
+        incoming().claimedAt == null &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().spaceType == 'personal' ||
+          (incoming().spaceType == 'estate' && isAdmin())
+        );
+
+      allow update: if isVerified() &&
+        isValidId(itemId) &&
+        isValidItem(incoming(), itemId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().spaceType == existing().spaceType &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Family member claims an available item
+          (
+            existing().status == 'available' &&
+            incoming().status == 'claimed' &&
+            incoming().claimedByUid == request.auth.uid &&
+            incoming().claimedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'claimedByUid', 'claimedByName', 'claimNote', 'claimedAt', 'updatedAt'
+            ])
+          ) ||
+          // Action 2: Claimant, item owner, or admin releases a claimed item back to available
+          (
+            existing().status == 'claimed' &&
+            (
+              existing().claimedByUid == request.auth.uid ||
+              existing().ownerId == request.auth.uid ||
+              isAdmin()
+            ) &&
+            incoming().status == 'available' &&
+            incoming().claimedByUid == null &&
+            incoming().claimedByName == null &&
+            incoming().claimNote == '' &&
+            incoming().claimedAt == null &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'claimedByUid', 'claimedByName', 'claimNote', 'claimedAt', 'updatedAt'
+            ])
+          ) ||
+          // Action 3: Item owner or admin edits item details or toggles available/archived
+          (
+            (existing().ownerId == request.auth.uid || isAdmin()) &&
+            incoming().claimedByUid == existing().claimedByUid &&
+            incoming().claimedByName == existing().claimedByName &&
+            incoming().claimNote == existing().claimNote &&
+            incoming().claimedAt == existing().claimedAt &&
+            (
+              (existing().status == 'claimed' && incoming().status == 'claimed') ||
+              (existing().status in ['available', 'archived'] && incoming().status in ['available', 'archived'])
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'description',
+              'category',
+              'era',
+              'condition',
+              'dimensions',
+              'provenance',
+              'imageUrl',
+              'ownerName',
+              'status',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified() &&
+        isValidId(itemId) && (
+          existing().ownerId == request.auth.uid || isAdmin()
+        );
+
+      // -----------------------------------------------------------------------
+      // Subcollection: photos (Multi-angle gallery images per item)
+      // -----------------------------------------------------------------------
+      match /photos/{photoId} {
+        allow get: if isValidId(itemId) && isValidId(photoId) && isVerified() && (
+          existing().visibility == 'family' ||
+          existing().ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/items/$(itemId)).data.ownerId == request.auth.uid ||
+          isAdmin()
+        );
+
+        allow list: if isVerified() && (
+          resource.data.visibility == 'family' ||
+          resource.data.ownerId == request.auth.uid ||
+          isAdmin()
+        );
+
+        allow create: if isVerified() &&
+          isValidId(itemId) &&
+          isValidId(photoId) &&
+          isValidItemPhoto(incoming(), itemId, photoId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/items/$(itemId)) &&
+          (
+            getAfter(/databases/$(database)/documents/items/$(itemId)).data.ownerId == request.auth.uid ||
+            isAdmin()
+          ) &&
+          incoming().ownerId == getAfter(/databases/$(database)/documents/items/$(itemId)).data.ownerId &&
+          (
+            (
+              getAfter(/databases/$(database)/documents/items/$(itemId)).data.status in ['available', 'claimed'] &&
+              incoming().visibility == 'family'
+            ) ||
+            (
+              getAfter(/databases/$(database)/documents/items/$(itemId)).data.status == 'archived' &&
+              incoming().visibility == 'owner_only'
+            )
+          );
+
+        allow update: if isVerified() &&
+          isValidId(itemId) &&
+          isValidId(photoId) &&
+          isValidItemPhoto(incoming(), itemId, photoId) &&
+          incoming().id == existing().id &&
+          incoming().itemId == existing().itemId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/items/$(itemId)) &&
+          (
+            getAfter(/databases/$(database)/documents/items/$(itemId)).data.ownerId == request.auth.uid ||
+            isAdmin()
+          ) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'imageUrl',
+            'order',
+            'visibility',
+            'updatedAt'
+          ]) &&
+          (
+            (
+              getAfter(/databases/$(database)/documents/items/$(itemId)).data.status in ['available', 'claimed'] &&
+              incoming().visibility == 'family'
+            ) ||
+            (
+              getAfter(/databases/$(database)/documents/items/$(itemId)).data.status == 'archived' &&
+              incoming().visibility == 'owner_only'
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(itemId) &&
+          isValidId(photoId) && (
+            existing().ownerId == request.auth.uid ||
+            get(/databases/$(database)/documents/items/$(itemId)).data.ownerId == request.auth.uid ||
+            isAdmin()
+          );
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: memberProfiles (Non-PII family spaces)
+    // -------------------------------------------------------------------------
+    match /memberProfiles/{userId} {
+      allow get: if isValidId(userId) && isVerified();
+
+      allow list: if isVerified() && (
+        resource.data.visibility == 'family' ||
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidMemberProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().roleLabel == 'Family Member' ||
+          (incoming().roleLabel == 'Estate Owner' && isAdmin())
+        );
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        (request.auth.uid == userId || isAdmin()) &&
+        isValidMemberProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().roleLabel == existing().roleLabel ||
+          isAdmin()
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'spaceTitle',
+          'spaceDescription',
+          'roleLabel',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(userId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: usersPrivate (Strictly isolated PII: email)
+    // -------------------------------------------------------------------------
+    match /usersPrivate/{userId} {
+      allow get: if isValidId(userId) && isVerified() && (
+        request.auth.uid == userId || isAdmin()
+      );
+
+      allow list: if isVerified() && isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserPrivate(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserPrivate(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+
+      allow delete: if isVerified() && isValidId(userId) && (
+        request.auth.uid == userId || isAdmin()
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: admins (Read-only marker; managed via console/admin SDK)
+    // -------------------------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isVerified() && (
+        request.auth.uid == userId || isAdmin()
+      );
+      allow list: if false;
+      allow write: if false;
+    }
+  }
+}
