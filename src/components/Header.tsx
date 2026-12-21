@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import type { User } from 'firebase/auth';
 import { Menu, X } from 'lucide-react';
+import type { AppUser } from '../types/heirloom';
 
 export type AppView = 'catalog' | 'spaces' | 'claims' | 'myspace';
 
 interface HeaderProps {
-  user: User | null;
+  user: AppUser | null;
   activeView: AppView;
   onNavigate: (view: AppView) => void;
   onOpenUpload: () => void;

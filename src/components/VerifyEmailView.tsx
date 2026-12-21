@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import type { User } from 'firebase/auth';
 import { MailCheck, RefreshCw } from 'lucide-react';
+import type { AppUser } from '../types/heirloom';
 
 interface VerifyEmailViewProps {
-  user: User;
+  user: AppUser;
   onRefreshVerification: () => Promise<boolean>;
   onResendEmail: () => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -101,7 +101,7 @@ export function VerifyEmailView({
         </div>
 
         <div className="pt-4 border-t border-[#E4DFD5] flex items-center justify-between text-xs text-[#6E685F]">
-          <span>Signed in as {user.displayName || user.email}</span>
+          <span>Signed in as {user.name || user.email}</span>
           <button
             type="button"
             onClick={() => void onSignOut()}

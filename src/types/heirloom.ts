@@ -1,5 +1,3 @@
-import type { Timestamp } from 'firebase/firestore';
-
 export const ITEM_CATEGORIES = [
   'Furniture',
   'Lighting',
@@ -46,6 +44,14 @@ export const BLUEPRINT_LIMITS = {
 
 export const ESTATE_OWNER_EMAIL = 'r.brett.perry@gmail.com';
 
+export interface AppUser {
+  id: string;
+  email: string;
+  name: string;
+  verified: boolean;
+  isAdmin?: boolean;
+}
+
 export interface HeirloomItem {
   id: string;
   title: string;
@@ -63,9 +69,9 @@ export interface HeirloomItem {
   claimedByUid: string | null;
   claimedByName: string | null;
   claimNote: string;
-  claimedAt: Timestamp | null;
-  createdAt: Timestamp;
-  updatedAt: Timestamp;
+  claimedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ItemPhoto {
@@ -75,19 +81,20 @@ export interface ItemPhoto {
   imageUrl: string;
   order: number;
   visibility: 'family' | 'owner_only';
-  createdAt: Timestamp;
-  updatedAt: Timestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface MemberProfile {
+  id: string;
   uid: string;
   displayName: string;
   spaceTitle: string;
   spaceDescription: string;
   roleLabel: 'Family Member' | 'Estate Owner';
   visibility: 'family';
-  createdAt: Timestamp;
-  updatedAt: Timestamp;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ItemFormInput {

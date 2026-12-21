@@ -75,8 +75,8 @@ export function AuthModal({
       setErrorMsg('Please enter your email address.');
       return;
     }
-    if (password.length < 6) {
-      setErrorMsg('Password must be at least 6 characters.');
+    if (password.length < 8) {
+      setErrorMsg('Password must be at least 8 characters.');
       return;
     }
 
@@ -286,11 +286,11 @@ export function AuthModal({
                   id="auth-password"
                   type={showPassword ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={8}
                   autoComplete={tab === 'signup' ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={tab === 'signup' ? 'At least 6 characters' : 'Enter password'}
+                  placeholder={tab === 'signup' ? 'At least 8 characters' : 'Enter password'}
                   className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]"
                 />
                 <button

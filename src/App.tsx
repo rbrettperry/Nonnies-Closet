@@ -1,25 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  onSnapshot,
-  query,
-  where,
-  type QuerySnapshot,
-} from 'firebase/firestore';
 import { AuthModal, type AuthModalTab } from './components/AuthModal';
 import { CatalogView } from './components/CatalogView';
 import { FamilySpacesView } from './components/FamilySpacesView';
@@ -30,65 +9,55 @@ import { MyClaimsView } from './components/MyClaimsView';
 import { MySpaceDashboard } from './components/MySpaceDashboard';
 import { UploadItemModal } from './components/UploadItemModal';
 import { VerifyEmailView } from './components/VerifyEmailView';
-import { auth, db, googleProvider, testFirestoreConnection } from './lib/firebase';
-import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
+import { toTimestampMs } from './lib/dateUtils';
 import {
+  COLLECTIONS,
   claimItem,
   createItem,
   deleteItem,
   ensureUserRecords,
+  mapItemRecord,
+  mapProfileRecord,
   releaseClaim,
   toggleItemVisibility,
   updateItemDetails,
   updateMemberProfile,
 } from './lib/itemsService';
+import { pb, testPocketBaseConnection, toAppUser } from './lib/pocketbase';
 import {
+  formatPocketBaseAuthError,
+  handlePocketBaseError,
+  OperationType,
+} from './lib/pocketbaseErrors';
+import {
+  BLUEPRINT_LIMITS,
   ESTATE_OWNER_EMAIL,
+  type AppUser,
   type HeirloomItem,
   type ItemFormInput,
   type MemberProfile,
   type SpaceType,
 } from './types/heirloom';
 
-function sortItemsDesc(snapshot: QuerySnapshot): HeirloomItem[] {
-  const list = snapshot.docs.map((d) => d.data() as HeirloomItem);
-  return list.sort((a, b) => {
-    const aMs = a.createdAt?.toMillis?.() ?? 0;
-    const bMs = b.createdAt?.toMillis?.() ?? 0;
-    return bMs - aMs;
-  });
+function sortItemsDesc(items: HeirloomItem[]): HeirloomItem[] {
+  return [...items].sort((a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt));
 }
 
-function formatAuthError(error: unknown): string {
-  const code =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code: unknown }).code)
-      : '';
-
-  switch (code) {
-    case 'auth/operation-not-allowed':
-      return 'Email/Password sign-in is not yet enabled in Firebase Authentication. Enable the Email/Password provider in Firebase Console, or sign in with Google.';
-    case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Switch to Sign In to access it.';
-    case 'auth/invalid-email':
-      return 'Please enter a valid email address.';
-    case 'auth/weak-password':
-      return 'Please choose a stronger password (at least 6 characters).';
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Incorrect email or password. Please check your details or reset your password.';
-    case 'auth/too-many-requests':
-      return 'Too many attempts. Please wait a moment and try again.';
-    case 'auth/popup-closed-by-user':
-      return 'Google sign-in window was closed before completing.';
-    default:
-      return error instanceof Error ? error.message : 'Unable to authenticate right now.';
+function applyItemRealtimeEvent(
+  list: HeirloomItem[],
+  action: string,
+  item: HeirloomItem,
+  predicate: (candidate: HeirloomItem) => boolean
+): HeirloomItem[] {
+  const without = list.filter((existing) => existing.id !== item.id);
+  if (action === 'delete' || !predicate(item)) {
+    return without;
   }
+  return sortItemsDesc([item, ...without]);
 }
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<AppUser | null>(null);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
@@ -129,7 +98,7 @@ export default function App() {
   }, [toastMessage]);
 
   useEffect(() => {
-    void testFirestoreConnection();
+    void testPocketBaseConnection();
   }, []);
 
   // Load user-provided available inventory for the signed-out landing page preview
@@ -138,10 +107,13 @@ export default function App() {
     let cancelled = false;
     setPreviewLoading(true);
 
-    getDocs(query(collection(db, 'items'), where('status', '==', 'available')))
-      .then((snap) => {
+    pb.collection(COLLECTIONS.ITEMS)
+      .getFullList({
+        filter: pb.filter('status = {:status}', { status: 'available' }),
+      })
+      .then((records) => {
         if (!cancelled) {
-          setPreviewItems(sortItemsDesc(snap));
+          setPreviewItems(sortItemsDesc(records.map(mapItemRecord)));
         }
       })
       .catch((err) => {
@@ -158,16 +130,18 @@ export default function App() {
     };
   }, [authReady, user]);
 
-  const initializeAuthenticatedMember = useCallback(async (activeUser: User) => {
-    setCatalogLoading(true);
+  const initializeAuthenticatedMember = useCallback(async (activeUser: AppUser) => {
     try {
       let adminFlag =
-        Boolean(activeUser.emailVerified) && activeUser.email === ESTATE_OWNER_EMAIL;
+        Boolean(activeUser.verified) &&
+        (activeUser.email === ESTATE_OWNER_EMAIL || activeUser.isAdmin === true);
 
-      if (!adminFlag && activeUser.emailVerified) {
+      if (!adminFlag && activeUser.verified) {
         try {
-          const adminSnap = await getDoc(doc(db, 'admins', activeUser.uid));
-          adminFlag = adminSnap.exists();
+          await pb
+            .collection(COLLECTIONS.ADMINS)
+            .getFirstListItem(pb.filter('uid = {:uid}', { uid: activeUser.id }));
+          adminFlag = true;
         } catch {
           adminFlag = false;
         }
@@ -182,9 +156,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+    let active = true;
+    let initializedVerifiedUserId: string | null = null;
+
+    const syncAuthState = async (nextUser: AppUser | null) => {
+      if (!active) return;
       setUser(nextUser);
       if (!nextUser) {
+        initializedVerifiedUserId = null;
         setIsEmailVerified(false);
         setIsAdmin(false);
         setMyProfile(null);
@@ -198,94 +177,183 @@ export default function App() {
         return;
       }
 
-      const verified = Boolean(nextUser.emailVerified);
+      const verified = Boolean(nextUser.verified);
       setIsEmailVerified(verified);
 
       if (verified) {
-        await initializeAuthenticatedMember(nextUser);
+        if (initializedVerifiedUserId !== nextUser.id) {
+          initializedVerifiedUserId = nextUser.id;
+          await initializeAuthenticatedMember(nextUser);
+        }
       } else {
+        initializedVerifiedUserId = null;
         setCatalogLoading(false);
       }
-      setAuthReady(true);
+      if (active) {
+        setAuthReady(true);
+      }
+    };
+
+    let initialHydrationDone = false;
+    const unsub = pb.authStore.onChange((_token, record) => {
+      if (!initialHydrationDone) return;
+      void syncAuthState(pb.authStore.isValid ? toAppUser(record) : null);
     });
 
-    return () => unsub();
-  }, [initializeAuthenticatedMember]);
-
-  // Attach Firestore listeners only when authenticated AND email-verified
-  useEffect(() => {
-    if (!authReady || !user || !isEmailVerified) return;
-
-    const itemsCol = collection(db, 'items');
-    const profilesCol = collection(db, 'memberProfiles');
-
-    const unsubAvailable = onSnapshot(
-      query(itemsCol, where('status', '==', 'available')),
-      (snap) => {
-        setAvailableItems(sortItemsDesc(snap));
-        setCatalogLoading(false);
-      },
-      (err) => {
-        setCatalogLoading(false);
-        handleFirestoreError(err, OperationType.LIST, 'items');
-      }
-    );
-
-    const unsubPersonal = onSnapshot(
-      query(itemsCol, where('ownerId', '==', user.uid)),
-      (snap) => {
-        setPersonalItems(sortItemsDesc(snap));
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'items');
-      }
-    );
-
-    const unsubClaimed = onSnapshot(
-      query(itemsCol, where('claimedByUid', '==', user.uid)),
-      (snap) => {
-        setClaimedItems(sortItemsDesc(snap));
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'items');
-      }
-    );
-
-    const unsubProfiles = onSnapshot(
-      query(profilesCol, where('visibility', '==', 'family')),
-      (snap) => {
-        const list = snap.docs.map((d) => d.data() as MemberProfile);
-        list.sort((a, b) => a.displayName.localeCompare(b.displayName));
-        setMemberProfiles(list);
-        const mine = list.find((p) => p.uid === user.uid);
-        if (mine) setMyProfile(mine);
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'memberProfiles');
-      }
-    );
-
-    let unsubEstate: (() => void) | undefined;
-    if (isAdmin) {
-      unsubEstate = onSnapshot(
-        query(itemsCol, where('spaceType', '==', 'estate')),
-        (snap) => {
-          setEstateItems(sortItemsDesc(snap));
-        },
-        (err) => {
-          handleFirestoreError(err, OperationType.LIST, 'items');
+    const hydrateAuth = async () => {
+      if (pb.authStore.isValid) {
+        try {
+          const authData = await pb.collection(COLLECTIONS.USERS).authRefresh();
+          await syncAuthState(toAppUser(authData.record));
+        } catch {
+          pb.authStore.clear();
+          await syncAuthState(null);
         }
-      );
-    }
+      } else {
+        await syncAuthState(null);
+      }
+    };
+
+    void hydrateAuth().finally(() => {
+      initialHydrationDone = true;
+    });
 
     return () => {
-      unsubAvailable();
-      unsubPersonal();
-      unsubClaimed();
-      unsubProfiles();
-      if (unsubEstate) unsubEstate();
+      active = false;
+      unsub();
     };
-  }, [authReady, user, isEmailVerified, isAdmin]);
+  }, [initializeAuthenticatedMember]);
+
+  const userId = user?.id ?? null;
+
+  // Fetch initial collections and attach PocketBase realtime subscriptions only when authenticated AND email-verified
+  useEffect(() => {
+    if (!authReady || !userId || !isEmailVerified) return;
+
+    let cancelled = false;
+    let unsubItems: (() => Promise<void>) | null = null;
+    let unsubProfiles: (() => Promise<void>) | null = null;
+    setCatalogLoading(true);
+
+    const loadInitialData = async () => {
+      try {
+        const [availableRecs, personalRecs, claimedRecs, profileRecs, estateRecs] =
+          await Promise.all([
+            pb.collection(COLLECTIONS.ITEMS).getFullList({
+              filter: pb.filter('status = {:status}', { status: 'available' }),
+            }),
+            pb.collection(COLLECTIONS.ITEMS).getFullList({
+              filter: pb.filter('ownerId = {:uid}', { uid: userId }),
+            }),
+            pb.collection(COLLECTIONS.ITEMS).getFullList({
+              filter: pb.filter('claimedByUid = {:uid}', { uid: userId }),
+            }),
+            pb.collection(COLLECTIONS.MEMBER_PROFILES).getFullList({
+              filter: pb.filter('visibility = {:visibility}', { visibility: 'family' }),
+            }),
+            isAdmin
+              ? pb.collection(COLLECTIONS.ITEMS).getFullList({
+                  filter: pb.filter('spaceType = {:spaceType}', { spaceType: 'estate' }),
+                })
+              : Promise.resolve([]),
+          ]);
+
+        if (cancelled) return;
+
+        setAvailableItems(sortItemsDesc(availableRecs.map(mapItemRecord)));
+        setPersonalItems(sortItemsDesc(personalRecs.map(mapItemRecord)));
+        setClaimedItems(sortItemsDesc(claimedRecs.map(mapItemRecord)));
+
+        const profiles = profileRecs
+          .map(mapProfileRecord)
+          .sort((a, b) => a.displayName.localeCompare(b.displayName));
+        setMemberProfiles(profiles);
+        const mine = profiles.find((p) => p.uid === userId);
+        if (mine) setMyProfile(mine);
+
+        if (isAdmin) {
+          setEstateItems(sortItemsDesc(estateRecs.map(mapItemRecord)));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          handlePocketBaseError(err, OperationType.LIST, COLLECTIONS.ITEMS);
+        }
+      } finally {
+        if (!cancelled) {
+          setCatalogLoading(false);
+        }
+      }
+    };
+
+    void loadInitialData().catch(() => {});
+
+    pb.collection(COLLECTIONS.ITEMS)
+      .subscribe('*', (event) => {
+        if (cancelled) return;
+        const item = mapItemRecord(event.record);
+        const action = event.action;
+
+        setAvailableItems((prev) =>
+          applyItemRealtimeEvent(prev, action, item, (i) => i.status === 'available')
+        );
+        setPersonalItems((prev) =>
+          applyItemRealtimeEvent(prev, action, item, (i) => i.ownerId === userId)
+        );
+        setClaimedItems((prev) =>
+          applyItemRealtimeEvent(prev, action, item, (i) => i.claimedByUid === userId)
+        );
+        if (isAdmin) {
+          setEstateItems((prev) =>
+            applyItemRealtimeEvent(prev, action, item, (i) => i.spaceType === 'estate')
+          );
+        }
+      })
+      .then((unsub) => {
+        if (cancelled) {
+          void unsub();
+        } else {
+          unsubItems = unsub;
+        }
+      })
+      .catch((err) => {
+        console.error('PocketBase items realtime subscription error:', err);
+      });
+
+    pb.collection(COLLECTIONS.MEMBER_PROFILES)
+      .subscribe('*', (event) => {
+        if (cancelled) return;
+        const profile = mapProfileRecord(event.record);
+        const action = event.action;
+
+        setMemberProfiles((prev) => {
+          const without = prev.filter((p) => p.id !== profile.id && p.uid !== profile.uid);
+          if (action === 'delete' || profile.visibility !== 'family') {
+            return without;
+          }
+          return [...without, profile].sort((a, b) => a.displayName.localeCompare(b.displayName));
+        });
+
+        if (profile.uid === userId && action !== 'delete') {
+          setMyProfile(profile);
+        }
+      })
+      .then((unsub) => {
+        if (cancelled) {
+          void unsub();
+        } else {
+          unsubProfiles = unsub;
+        }
+      })
+      .catch((err) => {
+        console.error('PocketBase memberProfiles realtime subscription error:', err);
+      });
+
+    return () => {
+      cancelled = true;
+      if (unsubItems) void unsubItems();
+      if (unsubProfiles) void unsubProfiles();
+    };
+  }, [authReady, userId, isEmailVerified, isAdmin]);
 
   // Keep open detail modal synced with real-time item updates
   const liveSelectedItem = useMemo(() => {
@@ -304,9 +372,20 @@ export default function App() {
     setAuthLoading(true);
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const authData = await pb.collection(COLLECTIONS.USERS).authWithOAuth2({
+        provider: 'google',
+      });
+      if (authData.meta?.name && !authData.record.name) {
+        try {
+          await pb.collection(COLLECTIONS.USERS).update(authData.record.id, {
+            name: String(authData.meta.name).slice(0, BLUEPRINT_LIMITS.OWNER_NAME_MAX),
+          });
+        } catch {
+          // Non-fatal if users update rule restricts updating name
+        }
+      }
     } catch (err) {
-      const message = formatAuthError(err);
+      const message = formatPocketBaseAuthError(err);
       setAuthError(message);
       throw new Error(message);
     } finally {
@@ -317,39 +396,47 @@ export default function App() {
   const handleEmailSignIn = async (email: string, password: string) => {
     setAuthError(null);
     try {
-      await signInWithEmailAndPassword(auth, email, password);
+      await pb.collection(COLLECTIONS.USERS).authWithPassword(email, password);
     } catch (err) {
-      throw new Error(formatAuthError(err));
+      throw new Error(formatPocketBaseAuthError(err));
     }
   };
 
   const handleEmailSignUp = async (name: string, email: string, password: string) => {
     setAuthError(null);
     try {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      await updateProfile(cred.user, { displayName: name });
-      await sendEmailVerification(cred.user);
+      await pb.collection(COLLECTIONS.USERS).create({
+        email,
+        password,
+        passwordConfirm: password,
+        name,
+        emailVisibility: false,
+      });
+      await pb.collection(COLLECTIONS.USERS).requestVerification(email);
+      try {
+        await pb.collection(COLLECTIONS.USERS).authWithPassword(email, password);
+      } catch {
+        // If PocketBase collection enforces "Only verified" on login, user verifies via email first
+      }
       showToast(`Account created! Please check ${email} to verify your address.`);
     } catch (err) {
-      throw new Error(formatAuthError(err));
+      throw new Error(formatPocketBaseAuthError(err));
     }
   };
 
   const handleResetPassword = async (email: string) => {
     try {
-      await sendPasswordResetEmail(auth, email);
+      await pb.collection(COLLECTIONS.USERS).requestPasswordReset(email);
     } catch (err) {
-      throw new Error(formatAuthError(err));
+      throw new Error(formatPocketBaseAuthError(err));
     }
   };
 
   const handleRefreshVerification = async (): Promise<boolean> => {
-    if (!auth.currentUser) return false;
-    await auth.currentUser.reload();
-    if (auth.currentUser.emailVerified) {
-      await auth.currentUser.getIdToken(true);
-      setIsEmailVerified(true);
-      await initializeAuthenticatedMember(auth.currentUser);
+    if (!pb.authStore.isValid) return false;
+    const authData = await pb.collection(COLLECTIONS.USERS).authRefresh();
+    const refreshedUser = toAppUser(authData.record);
+    if (refreshedUser?.verified) {
       showToast("Email verified — welcome to Nonnie's Closet.");
       return true;
     }
@@ -357,19 +444,19 @@ export default function App() {
   };
 
   const handleResendVerification = async () => {
-    if (!auth.currentUser) return;
-    await sendEmailVerification(auth.currentUser);
+    if (!user?.email) return;
+    await pb.collection(COLLECTIONS.USERS).requestVerification(user.email);
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    pb.authStore.clear();
     setActiveView('catalog');
     setSelectedItem(null);
     setUploadModalOpen(false);
   };
 
   const currentDisplayName =
-    myProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Family Member';
+    myProfile?.displayName || user?.name || user?.email?.split('@')[0] || 'Family Member';
 
   const handleOpenUpload = (preferredSpace?: SpaceType) => {
     setEditingItem(null);
@@ -391,7 +478,7 @@ export default function App() {
     if (!user) return;
     if (existing) {
       const nextOwnerName =
-        existing.ownerId === user.uid ? currentDisplayName : existing.ownerName;
+        existing.ownerId === user.id ? currentDisplayName : existing.ownerName;
       await updateItemDetails(
         existing.id,
         existing.status,
@@ -448,7 +535,8 @@ export default function App() {
     spaceDescription: string;
   }) => {
     if (!user) return;
-    await updateMemberProfile(user.uid, updates);
+    const updated = await updateMemberProfile(user.id, updates, myProfile?.id);
+    setMyProfile(updated);
     showToast('Updated your personal space details.');
   };
 
@@ -491,7 +579,7 @@ export default function App() {
           <CatalogView
             items={availableItems}
             loading={catalogLoading}
-            currentUserId={user.uid}
+            currentUserId={user.id}
             onSelectItem={setSelectedItem}
             onOpenUpload={() => handleOpenUpload('personal')}
           />
@@ -499,7 +587,7 @@ export default function App() {
           <FamilySpacesView
             profiles={memberProfiles}
             availableItems={availableItems}
-            currentUserId={user.uid}
+            currentUserId={user.id}
             onSelectItem={setSelectedItem}
             onOpenMySpace={() => setActiveView('myspace')}
           />
@@ -551,7 +639,7 @@ export default function App() {
 
       <ItemDetailModal
         item={liveSelectedItem}
-        currentUserId={user?.uid || ''}
+        currentUserId={user?.id || ''}
         isAdmin={isAdmin}
         onClose={() => setSelectedItem(null)}
         onClaim={handleClaim}

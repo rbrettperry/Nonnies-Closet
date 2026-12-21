@@ -1,25 +1,26 @@
-import type { User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
-import { db } from './firebase';
-import { handleFirestoreError, OperationType } from './firestoreErrors';
+import { ClientResponseError, type RecordModel } from 'pocketbase';
+import { pb } from './pocketbase';
+import { handlePocketBaseError, OperationType } from './pocketbaseErrors';
 import {
   BLUEPRINT_LIMITS,
+  type AppUser,
+  type HeirloomItem,
+  type ItemCategory,
+  type ItemCondition,
   type ItemFormInput,
   type ItemPhoto,
   type ItemStatus,
   type MemberProfile,
   type SpaceType,
 } from '../types/heirloom';
+
+export const COLLECTIONS = {
+  USERS: 'users',
+  ITEMS: 'items',
+  ITEM_PHOTOS: 'itemPhotos',
+  MEMBER_PROFILES: 'memberProfiles',
+  ADMINS: 'admins',
+} as const;
 
 function clampText(value: string, max: number, fallback = ''): string {
   const trimmed = value.trim();
@@ -41,52 +42,96 @@ function normalizePhotos(photos: string[], fallbackImageUrl: string): string[] {
   return fallback ? [fallback] : [];
 }
 
-export function generateSafeId(prefix = 'item'): string {
-  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'item';
-  const rand =
-    typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
-      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  return `${safePrefix}_${rand}`.slice(0, BLUEPRINT_LIMITS.ID_MAX);
+export function mapItemRecord(record: RecordModel): HeirloomItem {
+  return {
+    id: record.id,
+    title: typeof record.title === 'string' ? record.title : '',
+    description: typeof record.description === 'string' ? record.description : '',
+    category: record.category as ItemCategory,
+    era: typeof record.era === 'string' ? record.era : '',
+    condition: record.condition as ItemCondition,
+    dimensions: typeof record.dimensions === 'string' ? record.dimensions : '',
+    provenance: typeof record.provenance === 'string' ? record.provenance : '',
+    imageUrl: typeof record.imageUrl === 'string' ? record.imageUrl : '',
+    spaceType: (record.spaceType === 'estate' ? 'estate' : 'personal') as SpaceType,
+    ownerId: typeof record.ownerId === 'string' ? record.ownerId : '',
+    ownerName: typeof record.ownerName === 'string' ? record.ownerName : 'Family Member',
+    status: (record.status || 'available') as ItemStatus,
+    claimedByUid:
+      typeof record.claimedByUid === 'string' && record.claimedByUid ? record.claimedByUid : null,
+    claimedByName:
+      typeof record.claimedByName === 'string' && record.claimedByName
+        ? record.claimedByName
+        : null,
+    claimNote: typeof record.claimNote === 'string' ? record.claimNote : '',
+    claimedAt: typeof record.claimedAt === 'string' && record.claimedAt ? record.claimedAt : null,
+    createdAt:
+      (typeof record.createdAt === 'string' && record.createdAt) ||
+      (typeof record.created === 'string' ? record.created : ''),
+    updatedAt:
+      (typeof record.updatedAt === 'string' && record.updatedAt) ||
+      (typeof record.updated === 'string' ? record.updated : ''),
+  };
 }
 
-export async function ensureUserRecords(user: User, isOwner: boolean): Promise<MemberProfile> {
-  const profilePath = `memberProfiles/${user.uid}`;
-  const privatePath = `usersPrivate/${user.uid}`;
-  const profileRef = doc(db, 'memberProfiles', user.uid);
-  const privateRef = doc(db, 'usersPrivate', user.uid);
+export function mapItemPhotoRecord(record: RecordModel): ItemPhoto {
+  return {
+    id: record.id,
+    itemId: typeof record.itemId === 'string' ? record.itemId : '',
+    ownerId: typeof record.ownerId === 'string' ? record.ownerId : '',
+    imageUrl: typeof record.imageUrl === 'string' ? record.imageUrl : '',
+    order: typeof record.order === 'number' ? record.order : 0,
+    visibility: record.visibility === 'owner_only' ? 'owner_only' : 'family',
+    createdAt:
+      (typeof record.createdAt === 'string' && record.createdAt) ||
+      (typeof record.created === 'string' ? record.created : ''),
+    updatedAt:
+      (typeof record.updatedAt === 'string' && record.updatedAt) ||
+      (typeof record.updated === 'string' ? record.updated : ''),
+  };
+}
 
+export function mapProfileRecord(record: RecordModel): MemberProfile {
+  return {
+    id: record.id,
+    uid: typeof record.uid === 'string' && record.uid ? record.uid : record.id,
+    displayName: typeof record.displayName === 'string' ? record.displayName : 'Family Member',
+    spaceTitle: typeof record.spaceTitle === 'string' ? record.spaceTitle : 'Family Space',
+    spaceDescription: typeof record.spaceDescription === 'string' ? record.spaceDescription : '',
+    roleLabel: record.roleLabel === 'Estate Owner' ? 'Estate Owner' : 'Family Member',
+    visibility: 'family',
+    createdAt:
+      (typeof record.createdAt === 'string' && record.createdAt) ||
+      (typeof record.created === 'string' ? record.created : ''),
+    updatedAt:
+      (typeof record.updatedAt === 'string' && record.updatedAt) ||
+      (typeof record.updated === 'string' ? record.updated : ''),
+  };
+}
+
+export async function ensureUserRecords(user: AppUser, isOwner: boolean): Promise<MemberProfile> {
+  const profilePath = `${COLLECTIONS.MEMBER_PROFILES}/${user.id}`;
   const fallbackName = clampText(
-    user.displayName || user.email?.split('@')[0] || 'Family Member',
+    user.name || user.email?.split('@')[0] || 'Family Member',
     BLUEPRINT_LIMITS.OWNER_NAME_MAX,
     'Family Member'
   );
 
-  // Ensure isolated PII record exists
   try {
-    const privateSnap = await getDoc(privateRef);
-    if (!privateSnap.exists()) {
-      await setDoc(privateRef, {
-        uid: user.uid,
-        email: clampText(user.email || `${user.uid}@family.local`, 254),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, privatePath);
-  }
-
-  // Ensure non-PII MemberProfile exists
-  try {
-    const profileSnap = await getDoc(profileRef);
-    if (profileSnap.exists()) {
-      return profileSnap.data() as MemberProfile;
+    try {
+      const existing = await pb
+        .collection(COLLECTIONS.MEMBER_PROFILES)
+        .getFirstListItem(pb.filter('uid = {:uid}', { uid: user.id }));
+      return mapProfileRecord(existing);
+    } catch (error) {
+      if (!(error instanceof ClientResponseError && error.status === 404)) {
+        throw error;
+      }
     }
 
     const firstName = fallbackName.split(' ')[0] || fallbackName;
-    const newProfile = {
-      uid: user.uid,
+    const created = await pb.collection(COLLECTIONS.MEMBER_PROFILES).create({
+      uid: user.id,
       displayName: fallbackName,
       spaceTitle: clampText(
         isOwner ? 'Main Estate & Curated Parlor' : `${firstName}'s Family Space`,
@@ -99,15 +144,12 @@ export async function ensureUserRecords(user: User, isOwner: boolean): Promise<M
         BLUEPRINT_LIMITS.SPACE_DESC_MAX
       ),
       roleLabel: isOwner ? 'Estate Owner' : 'Family Member',
-      visibility: 'family' as const,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await setDoc(profileRef, newProfile);
-    const createdSnap = await getDoc(profileRef);
-    return (createdSnap.data() as MemberProfile) || (newProfile as unknown as MemberProfile);
+      visibility: 'family',
+    });
+
+    return mapProfileRecord(created);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, profilePath);
+    handlePocketBaseError(error, OperationType.WRITE, profilePath);
   }
 }
 
@@ -117,50 +159,72 @@ export async function updateMemberProfile(
     displayName: string;
     spaceTitle: string;
     spaceDescription: string;
-  }
-): Promise<void> {
-  const path = `memberProfiles/${userId}`;
+  },
+  profileRecordId?: string
+): Promise<MemberProfile> {
+  const path = `${COLLECTIONS.MEMBER_PROFILES}/${profileRecordId || userId}`;
+  const clampedName = clampText(
+    updates.displayName,
+    BLUEPRINT_LIMITS.OWNER_NAME_MAX,
+    'Family Member'
+  );
+
   try {
-    await updateDoc(doc(db, 'memberProfiles', userId), {
-      displayName: clampText(updates.displayName, BLUEPRINT_LIMITS.OWNER_NAME_MAX, 'Family Member'),
+    let recordId = profileRecordId;
+    if (!recordId) {
+      const existing = await pb
+        .collection(COLLECTIONS.MEMBER_PROFILES)
+        .getFirstListItem(pb.filter('uid = {:uid}', { uid: userId }));
+      recordId = existing.id;
+    }
+
+    const updated = await pb.collection(COLLECTIONS.MEMBER_PROFILES).update(recordId, {
+      displayName: clampedName,
       spaceTitle: clampText(updates.spaceTitle, BLUEPRINT_LIMITS.SPACE_TITLE_MAX, 'Family Space'),
       spaceDescription: clampText(updates.spaceDescription, BLUEPRINT_LIMITS.SPACE_DESC_MAX),
-      updatedAt: serverTimestamp(),
     });
+
+    // Best-effort sync of display name on the PocketBase auth user record
+    try {
+      await pb.collection(COLLECTIONS.USERS).update(userId, { name: clampedName });
+    } catch {
+      // Non-fatal if users update rule restricts this field
+    }
+
+    return mapProfileRecord(updated);
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handlePocketBaseError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function getItemPhotos(itemId: string): Promise<string[]> {
-  const photosPath = `items/${itemId}/photos`;
+  const photosPath = `${COLLECTIONS.ITEM_PHOTOS}?itemId=${itemId}`;
   try {
-    const snap = await getDocs(collection(db, 'items', itemId, 'photos'));
-    const docs = snap.docs
-      .map((d) => d.data() as ItemPhoto)
+    const records = await pb.collection(COLLECTIONS.ITEM_PHOTOS).getFullList({
+      filter: pb.filter('itemId = {:itemId}', { itemId }),
+    });
+    const docs = records
+      .map(mapItemPhotoRecord)
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     return docs.map((d) => d.imageUrl).filter(Boolean);
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, photosPath);
+    handlePocketBaseError(error, OperationType.LIST, photosPath);
   }
 }
 
 export async function createItem(
   input: ItemFormInput,
   spaceType: SpaceType,
-  user: User,
+  user: AppUser,
   ownerName: string
 ): Promise<string> {
-  const id = generateSafeId(spaceType === 'estate' ? 'est' : 'itm');
-  const path = `items/${id}`;
+  const path = COLLECTIONS.ITEMS;
   const photos = normalizePhotos(input.photos, input.imageUrl);
   const coverUrl = photos[0] || '';
   const visibility = input.status === 'archived' ? 'owner_only' : 'family';
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'items', id), {
-      id,
+    const createdItem = await pb.collection(COLLECTIONS.ITEMS).create({
       title: clampText(input.title, BLUEPRINT_LIMITS.TITLE_MAX, 'Untitled Heirloom'),
       description: clampText(input.description, BLUEPRINT_LIMITS.DESCRIPTION_MAX),
       category: input.category,
@@ -170,35 +234,30 @@ export async function createItem(
       provenance: clampText(input.provenance, BLUEPRINT_LIMITS.PROVENANCE_MAX),
       imageUrl: coverUrl,
       spaceType,
-      ownerId: user.uid,
+      ownerId: user.id,
       ownerName: clampText(ownerName, BLUEPRINT_LIMITS.OWNER_NAME_MAX, 'Family Member'),
       status: input.status,
-      claimedByUid: null,
-      claimedByName: null,
+      claimedByUid: '',
+      claimedByName: '',
       claimNote: '',
-      claimedAt: null,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      claimedAt: '',
     });
 
-    photos.forEach((photoUrl, index) => {
-      const photoId = generateSafeId('pho');
-      batch.set(doc(db, 'items', id, 'photos', photoId), {
-        id: photoId,
-        itemId: id,
-        ownerId: user.uid,
-        imageUrl: photoUrl,
-        order: index,
-        visibility,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    });
+    await Promise.all(
+      photos.map((photoUrl, index) =>
+        pb.collection(COLLECTIONS.ITEM_PHOTOS).create({
+          itemId: createdItem.id,
+          ownerId: user.id,
+          imageUrl: photoUrl,
+          order: index,
+          visibility,
+        })
+      )
+    );
 
-    await batch.commit();
-    return id;
+    return createdItem.id;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handlePocketBaseError(error, OperationType.CREATE, path);
   }
 }
 
@@ -209,24 +268,24 @@ export async function updateItemDetails(
   ownerName: string,
   ownerId: string
 ): Promise<void> {
-  const path = `items/${itemId}`;
-  const photosPath = `items/${itemId}/photos`;
-  const nextStatus: ItemStatus =
-    currentStatus === 'claimed' ? 'claimed' : input.status;
+  const path = `${COLLECTIONS.ITEMS}/${itemId}`;
+  const photosPath = `${COLLECTIONS.ITEM_PHOTOS}?itemId=${itemId}`;
+  const nextStatus: ItemStatus = currentStatus === 'claimed' ? 'claimed' : input.status;
   const visibility = nextStatus === 'archived' ? 'owner_only' : 'family';
   const photos = normalizePhotos(input.photos, input.imageUrl);
   const coverUrl = photos[0] || '';
 
-  let existingPhotoDocs;
+  let existingPhotos: RecordModel[];
   try {
-    existingPhotoDocs = await getDocs(collection(db, 'items', itemId, 'photos'));
+    existingPhotos = await pb.collection(COLLECTIONS.ITEM_PHOTOS).getFullList({
+      filter: pb.filter('itemId = {:itemId}', { itemId }),
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, photosPath);
+    handlePocketBaseError(error, OperationType.LIST, photosPath);
   }
 
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'items', itemId), {
+    await pb.collection(COLLECTIONS.ITEMS).update(itemId, {
       title: clampText(input.title, BLUEPRINT_LIMITS.TITLE_MAX, 'Untitled Heirloom'),
       description: clampText(input.description, BLUEPRINT_LIMITS.DESCRIPTION_MAX),
       category: input.category,
@@ -237,30 +296,25 @@ export async function updateItemDetails(
       imageUrl: coverUrl,
       ownerName: clampText(ownerName, BLUEPRINT_LIMITS.OWNER_NAME_MAX, 'Family Member'),
       status: nextStatus,
-      updatedAt: serverTimestamp(),
     });
 
-    existingPhotoDocs.docs.forEach((existingDoc) => {
-      batch.delete(existingDoc.ref);
-    });
+    await Promise.all(
+      existingPhotos.map((photoRec) => pb.collection(COLLECTIONS.ITEM_PHOTOS).delete(photoRec.id))
+    );
 
-    photos.forEach((photoUrl, index) => {
-      const photoId = generateSafeId('pho');
-      batch.set(doc(db, 'items', itemId, 'photos', photoId), {
-        id: photoId,
-        itemId,
-        ownerId,
-        imageUrl: photoUrl,
-        order: index,
-        visibility,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    await batch.commit();
+    await Promise.all(
+      photos.map((photoUrl, index) =>
+        pb.collection(COLLECTIONS.ITEM_PHOTOS).create({
+          itemId,
+          ownerId,
+          imageUrl: photoUrl,
+          order: index,
+          visibility,
+        })
+      )
+    );
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handlePocketBaseError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -268,112 +322,126 @@ export async function toggleItemVisibility(
   itemId: string,
   nextStatus: 'available' | 'archived'
 ): Promise<void> {
-  const path = `items/${itemId}`;
-  const photosPath = `items/${itemId}/photos`;
+  const path = `${COLLECTIONS.ITEMS}/${itemId}`;
+  const photosPath = `${COLLECTIONS.ITEM_PHOTOS}?itemId=${itemId}`;
   const visibility = nextStatus === 'archived' ? 'owner_only' : 'family';
 
-  let existingPhotoDocs;
+  let existingPhotos: RecordModel[];
   try {
-    existingPhotoDocs = await getDocs(collection(db, 'items', itemId, 'photos'));
+    existingPhotos = await pb.collection(COLLECTIONS.ITEM_PHOTOS).getFullList({
+      filter: pb.filter('itemId = {:itemId}', { itemId }),
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, photosPath);
+    handlePocketBaseError(error, OperationType.LIST, photosPath);
   }
 
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'items', itemId), {
+    await pb.collection(COLLECTIONS.ITEMS).update(itemId, {
       status: nextStatus,
-      updatedAt: serverTimestamp(),
     });
 
-    existingPhotoDocs.docs.forEach((photoDoc) => {
-      batch.update(photoDoc.ref, {
-        visibility,
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    await batch.commit();
+    await Promise.all(
+      existingPhotos.map((photoRec) =>
+        pb.collection(COLLECTIONS.ITEM_PHOTOS).update(photoRec.id, {
+          visibility,
+        })
+      )
+    );
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handlePocketBaseError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function claimItem(
   itemId: string,
-  user: User,
+  user: AppUser,
   claimantName: string,
   claimNote: string
 ): Promise<void> {
-  const path = `items/${itemId}`;
-  const itemRef = doc(db, 'items', itemId);
+  const path = `${COLLECTIONS.ITEMS}/${itemId}`;
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(itemRef);
-      if (!snap.exists()) {
+    let currentRecord: RecordModel;
+    try {
+      currentRecord = await pb.collection(COLLECTIONS.ITEMS).getOne(itemId);
+    } catch (error) {
+      if (error instanceof ClientResponseError && error.status === 404) {
         throw new Error('CONFLICT: This piece is no longer in the catalog.');
       }
-      const data = snap.data();
-      if (data.status !== 'available') {
-        throw new Error('CONFLICT: This piece was just claimed by another family member.');
-      }
-      tx.update(itemRef, {
+      throw error;
+    }
+
+    if (currentRecord.status !== 'available') {
+      throw new Error('CONFLICT: This piece was just claimed by another family member.');
+    }
+
+    try {
+      await pb.collection(COLLECTIONS.ITEMS).update(itemId, {
         status: 'claimed',
-        claimedByUid: user.uid,
+        claimedByUid: user.id,
         claimedByName: clampText(claimantName, BLUEPRINT_LIMITS.OWNER_NAME_MAX, 'Family Member'),
         claimNote: clampText(claimNote, BLUEPRINT_LIMITS.CLAIM_NOTE_MAX),
-        claimedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        claimedAt: new Date().toISOString(),
       });
-    });
+    } catch (error) {
+      if (error instanceof ClientResponseError && (error.status === 403 || error.status === 404)) {
+        throw new Error(
+          'CONFLICT: This piece was just claimed by another family member or is no longer available.'
+        );
+      }
+      throw error;
+    }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('CONFLICT:')) {
       throw new Error(error.message.replace('CONFLICT: ', ''));
     }
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handlePocketBaseError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function releaseClaim(itemId: string): Promise<void> {
-  const path = `items/${itemId}`;
+  const path = `${COLLECTIONS.ITEMS}/${itemId}`;
   try {
-    await updateDoc(doc(db, 'items', itemId), {
+    await pb.collection(COLLECTIONS.ITEMS).update(itemId, {
       status: 'available',
-      claimedByUid: null,
-      claimedByName: null,
+      claimedByUid: '',
+      claimedByName: '',
       claimNote: '',
-      claimedAt: null,
-      updatedAt: serverTimestamp(),
+      claimedAt: '',
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handlePocketBaseError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function deleteItem(itemId: string): Promise<void> {
-  const path = `items/${itemId}`;
-  const photosPath = `items/${itemId}/photos`;
+  const path = `${COLLECTIONS.ITEMS}/${itemId}`;
+  const photosPath = `${COLLECTIONS.ITEM_PHOTOS}?itemId=${itemId}`;
 
-  let existingPhotoDocs;
+  let existingPhotos: RecordModel[];
   try {
-    existingPhotoDocs = await getDocs(collection(db, 'items', itemId, 'photos'));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, photosPath);
-  }
-
-  try {
-    const batch = writeBatch(db);
-    existingPhotoDocs.docs.forEach((photoDoc) => {
-      batch.delete(photoDoc.ref);
+    existingPhotos = await pb.collection(COLLECTIONS.ITEM_PHOTOS).getFullList({
+      filter: pb.filter('itemId = {:itemId}', { itemId }),
     });
-    batch.delete(doc(db, 'items', itemId));
-    await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handlePocketBaseError(error, OperationType.LIST, photosPath);
   }
-}
 
-export function getItemsCollectionRef() {
-  return collection(db, 'items');
+  try {
+    await Promise.all(
+      existingPhotos.map((photoRec) =>
+        pb
+          .collection(COLLECTIONS.ITEM_PHOTOS)
+          .delete(photoRec.id)
+          .catch((err) => {
+            if (!(err instanceof ClientResponseError && err.status === 404)) {
+              throw err;
+            }
+          })
+      )
+    );
+    await pb.collection(COLLECTIONS.ITEMS).delete(itemId);
+  } catch (error) {
+    handlePocketBaseError(error, OperationType.DELETE, path);
+  }
 }
